@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,6 +37,30 @@ _DEFAULT_PORT_LOCK_DIR = "/tmp/slime_browser_local_process_ports"
 
 _ENV_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_ENV_DIR, "..", "..", ".."))
+
+
+class AsyncPopen:
+    """Small async-compatible wrapper for subprocesses started off the main thread."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+
+    @property
+    def pid(self) -> int:
+        return self._popen.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    async def wait(self) -> int:
+        return await asyncio.to_thread(self._popen.wait)
 
 
 def _get_env_int(name: str, default: int) -> int:
@@ -491,7 +516,7 @@ class LocalProcessWebEnv:
 
 async def _wait_until_healthy(
     base_url: str,
-    proc: asyncio.subprocess.Process,
+    proc: AsyncPopen,
     *,
     startup_timeout_secs: float,
     startup_poll_secs: float,
@@ -577,7 +602,7 @@ async def create_local_process_env(local_cfg: Dict[str, Any]) -> LocalProcessWeb
     slot_acquired = False
     port_lease: LocalProcessPortLease | None = None
     log_file = None
-    proc: asyncio.subprocess.Process | None = None
+    proc: AsyncPopen | None = None
     startup_start = time.monotonic()
     try:
         await slot_pool.acquire(timeout=acquire_timeout_secs)
@@ -587,18 +612,22 @@ async def create_local_process_env(local_cfg: Dict[str, Any]) -> LocalProcessWeb
         log_path = os.path.join(log_dir, f"env_server_{port_lease.port}_{int(time.time() * 1000)}.log")
         log_file = open(log_path, "ab", buffering=0)
 
-        proc = await asyncio.create_subprocess_exec(
-            python_bin,
-            "-m",
-            "openwebrl.docker.env_server",
-            "--host",
-            host,
-            "--port",
-            str(port_lease.port),
-            stdout=log_file,
-            stderr=log_file,
-            cwd=_PROJECT_ROOT,
-            start_new_session=True,
+        proc = AsyncPopen(
+            subprocess.Popen(
+                [
+                    python_bin,
+                    "-m",
+                    "openwebrl.docker.env_server",
+                    "--host",
+                    host,
+                    "--port",
+                    str(port_lease.port),
+                ],
+                stdout=log_file,
+                stderr=log_file,
+                cwd=_PROJECT_ROOT,
+                start_new_session=True,
+            )
         )
         base_url = f"http://{host}:{port_lease.port}"
         logger.info(
